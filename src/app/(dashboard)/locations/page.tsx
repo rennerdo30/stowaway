@@ -66,8 +66,30 @@ export default function LocationsPage() {
   }, []);
 
   useEffect(() => {
-    fetchLocations();
-  }, [fetchLocations]);
+    let cancelled = false;
+    async function loadLocations() {
+      try {
+        const response = await fetch("/api/locations");
+        const data = await response.json();
+        if (!cancelled) {
+          setLocations(data.locations || []);
+        }
+      } catch (error) {
+        if (!cancelled) {
+          console.error("Error fetching locations:", error);
+          toast.error("Failed to fetch locations");
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    }
+    void loadLocations();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleOpenDialog = (location?: Location) => {
     if (location) {

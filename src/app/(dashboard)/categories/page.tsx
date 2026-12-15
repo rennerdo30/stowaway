@@ -88,8 +88,30 @@ export default function CategoriesPage() {
   }, []);
 
   useEffect(() => {
-    fetchCategories();
-  }, [fetchCategories]);
+    let cancelled = false;
+    async function loadCategories() {
+      try {
+        const response = await fetch("/api/categories");
+        const data = await response.json();
+        if (!cancelled) {
+          setCategories(data.categories || []);
+        }
+      } catch (error) {
+        if (!cancelled) {
+          console.error("Error fetching categories:", error);
+          toast.error("Failed to fetch categories");
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    }
+    void loadCategories();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleOpenDialog = (category?: Category) => {
     if (category) {
