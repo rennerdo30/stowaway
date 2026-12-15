@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useState, useEffect, useCallback } from "react";
+import { Suspense, useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -73,78 +73,95 @@ function ItemsContent() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [locations, setLocations] = useState<Location[]>([]);
   const [page, setPage] = useState(FIRST_PAGE);
+  const [reloadKey, setReloadKey] = useState(0);
   const [meta, setMeta] = useState({ total: 0, totalPages: 0 });
 
   // Typing should not fire a request per keystroke.
   useEffect(() => {
-    const timeoutId = setTimeout(
-      () => setSearch(searchInput),
-      SEARCH_DEBOUNCE_MS
-    );
+    const timeoutId = setTimeout(() => {
+      setSearch((current) => {
+        if (current === searchInput) return current;
+        setPage(FIRST_PAGE);
+        setLoading(true);
+        setError(null);
+        return searchInput;
+      });
+    }, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timeoutId);
   }, [searchInput]);
 
-  // Any filter change starts again from the first page, otherwise a narrower
-  // result set can land the user on a page that no longer exists.
   useEffect(() => {
-    setPage(FIRST_PAGE);
-  }, [search, categoryId, locationId, lowStock]);
+    const controller = new AbortController();
+    async function loadItems() {
+      try {
+        const params = new URLSearchParams();
+        if (search) params.set("search", search);
+        if (categoryId) params.set("categoryId", categoryId);
+        if (locationId) params.set("locationId", locationId);
+        if (lowStock) params.set("lowStock", "true");
+        params.set("page", page.toString());
+        params.set("limit", ITEMS_PAGE_SIZE.toString());
 
-  const fetchItems = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const params = new URLSearchParams();
-      if (search) params.set("search", search);
-      if (categoryId) params.set("categoryId", categoryId);
-      if (locationId) params.set("locationId", locationId);
-      if (lowStock) params.set("lowStock", "true");
-      params.set("page", page.toString());
-      params.set("limit", ITEMS_PAGE_SIZE.toString());
-
-      const response = await fetch(`/api/items?${params}`);
-      if (!response.ok) {
-        throw new Error(`Request failed with status ${response.status}`);
+        const response = await fetch(`/api/items?${params}`, {
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          throw new Error(`Request failed with status ${response.status}`);
+        }
+        const data: ItemsResponse = await response.json();
+        setItems(data.items);
+        setMeta({
+          total: data.pagination.total,
+          totalPages: data.pagination.totalPages,
+        });
+      } catch (fetchError) {
+        if (controller.signal.aborted) return;
+        console.error("Error fetching items:", fetchError);
+        setItems([]);
+        setError("We could not load your items. Please try again.");
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
       }
-      const data: ItemsResponse = await response.json();
-      setItems(data.items);
-      setMeta({
-        total: data.pagination.total,
-        totalPages: data.pagination.totalPages,
-      });
-    } catch (fetchError) {
-      console.error("Error fetching items:", fetchError);
-      setItems([]);
-      setError("We could not load your items. Please try again.");
-    } finally {
-      setLoading(false);
     }
-  }, [search, categoryId, locationId, lowStock, page]);
+    void loadItems();
+    return () => controller.abort();
+  }, [search, categoryId, locationId, lowStock, page, reloadKey]);
 
-  const fetchFilters = useCallback(async () => {
-    try {
-      const [categoriesRes, locationsRes] = await Promise.all([
-        fetch("/api/categories"),
-        fetch("/api/locations"),
-      ]);
-      const [categoriesData, locationsData] = await Promise.all([
-        categoriesRes.json(),
-        locationsRes.json(),
-      ]);
-      setCategories(categoriesData.categories || []);
-      setLocations(locationsData.locations || []);
-    } catch (fetchError) {
-      console.error("Error fetching filters:", fetchError);
+  useEffect(() => {
+    let cancelled = false;
+    async function loadFilters() {
+      try {
+        const [categoriesRes, locationsRes] = await Promise.all([
+          fetch("/api/categories"),
+          fetch("/api/locations"),
+        ]);
+        const [categoriesData, locationsData] = await Promise.all([
+          categoriesRes.json(),
+          locationsRes.json(),
+        ]);
+        if (!cancelled) {
+          setCategories(categoriesData.categories || []);
+          setLocations(locationsData.locations || []);
+        }
+      } catch (fetchError) {
+        if (!cancelled) {
+          console.error("Error fetching filters:", fetchError);
+        }
+      }
     }
+    void loadFilters();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  useEffect(() => {
-    fetchItems();
-  }, [fetchItems]);
-
-  useEffect(() => {
-    fetchFilters();
-  }, [fetchFilters]);
+  const triggerReload = () => {
+    setLoading(true);
+    setError(null);
+    setReloadKey((current) => current + 1);
+  };
 
   const handleDelete = async (id: string) => {
     if (!confirm("Are you sure you want to delete this item?")) return;
@@ -152,7 +169,7 @@ function ItemsContent() {
     try {
       const response = await fetch(`/api/items/${id}`, { method: "DELETE" });
       if (response.ok) {
-        fetchItems();
+        triggerReload();
       }
     } catch (deleteError) {
       console.error("Error deleting item:", deleteError);
@@ -168,6 +185,9 @@ function ItemsContent() {
     setCategoryId("");
     setLocationId("");
     setLowStock(false);
+    setPage(FIRST_PAGE);
+    setLoading(true);
+    setError(null);
   };
 
   const firstRowOnPage = (page - 1) * ITEMS_PAGE_SIZE + 1;
@@ -225,9 +245,12 @@ function ItemsContent() {
               <Label htmlFor="item-category">Category</Label>
               <Select
                 value={categoryId || ALL_OPTION}
-                onValueChange={(value) =>
-                  setCategoryId(value === ALL_OPTION ? "" : value)
-                }
+                onValueChange={(value) => {
+                  setCategoryId(value === ALL_OPTION ? "" : value);
+                  setPage(FIRST_PAGE);
+                  setLoading(true);
+                  setError(null);
+                }}
               >
                 <SelectTrigger id="item-category" className="w-full">
                   <SelectValue placeholder="All categories" />
@@ -247,9 +270,12 @@ function ItemsContent() {
               <Label htmlFor="item-location">Location</Label>
               <Select
                 value={locationId || ALL_OPTION}
-                onValueChange={(value) =>
-                  setLocationId(value === ALL_OPTION ? "" : value)
-                }
+                onValueChange={(value) => {
+                  setLocationId(value === ALL_OPTION ? "" : value);
+                  setPage(FIRST_PAGE);
+                  setLoading(true);
+                  setError(null);
+                }}
               >
                 <SelectTrigger id="item-location" className="w-full">
                   <SelectValue placeholder="All locations" />
@@ -269,7 +295,12 @@ function ItemsContent() {
               <Checkbox
                 id="low-stock"
                 checked={lowStock}
-                onCheckedChange={(checked) => setLowStock(checked === true)}
+                onCheckedChange={(checked) => {
+                  setLowStock(checked === true);
+                  setPage(FIRST_PAGE);
+                  setLoading(true);
+                  setError(null);
+                }}
               />
               <Label htmlFor="low-stock" className="font-normal">
                 Low stock only
@@ -288,7 +319,7 @@ function ItemsContent() {
             title="Something went wrong"
             description={error}
             action={
-              <Button variant="outline" size="sm" onClick={() => fetchItems()}>
+              <Button variant="outline" size="sm" onClick={triggerReload}>
                 <RotateCcw className="size-4" aria-hidden="true" />
                 Try again
               </Button>
@@ -344,7 +375,11 @@ function ItemsContent() {
               variant="outline"
               size="sm"
               disabled={page === FIRST_PAGE}
-              onClick={() => setPage((current) => current - 1)}
+              onClick={() => {
+                setLoading(true);
+                setError(null);
+                setPage((current) => current - 1);
+              }}
             >
               Previous
             </Button>
@@ -355,7 +390,11 @@ function ItemsContent() {
               variant="outline"
               size="sm"
               disabled={page >= meta.totalPages}
-              onClick={() => setPage((current) => current + 1)}
+              onClick={() => {
+                setLoading(true);
+                setError(null);
+                setPage((current) => current + 1);
+              }}
             >
               Next
             </Button>
